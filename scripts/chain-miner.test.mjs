@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {
+  NORMAL_TARGET,
+  MAX_TARGET,
+  SHARE_TARGET,
+  buildHeader,
+  canon,
+  hashHeader,
+  headerHash,
+  headerParts,
+  readConfig,
+  runMiner,
+  shouldMine,
+} from './chain-miner.mjs';
+
+const ADDR = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+function listen(server) {
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve(port);
+    });
+  });
+}
+
+function close(server) {
+  return new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+}
+
+async function withMock(handler, fn) {
+  const calls = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const body = raw ? JSON.parse(raw) : null;
+    calls.push({ method: req.method, url: req.url, body });
+    const out = await handler({ req, body, calls });
+    res.writeHead(out.status || 200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(out.json ?? {}));
+  });
+  const port = await listen(server);
+  try {
+    return await fn({ url: `http://127.0.0.1:${port}`, calls });
+  } finally {
+    await close(server);
+  }
+}
+
+function baseTemplate(overrides = {}) {
+  return {
+    id: '0123456789abcdef',
+    v: 2,
+    height: 1071,
+    prev: 'aa'.repeat(32),
+    merkle: 'bb'.repeat(32),
+    tmpl: new Date().toISOString(),
+    target: NORMAL_TARGET,
+    min: false,
+    miner: ADDR,
+    difficulty: 1023.984,
+    share: null,
+    ...overrides,
+  };
+}
+
+test('fast header hashing matches canonical headerHash', () => {
+  const tmpl = baseTemplate();
+  const time = '2026-01-01T00:00:01.000Z';
+  const header = buildHeader(tmpl, 42, time);
+  const { prefix, suffix } = headerParts(tmpl, time);
+  assert.equal(prefix + 42 + suffix, canon(header));
+  assert.equal(hashHeader(prefix, 42, suffix), headerHash(header));
+});
+
+test('shouldMine keeps hashing at normal difficulty', () => {
+  const normal = shouldMine(baseTemplate(), { idleOnly: false });
+  assert.equal(normal.ok, true);
+  assert.equal(normal.reason, 'normal-diff');
+  const idle = shouldMine(baseTemplate(), { idleOnly: true });
+  assert.equal(idle.ok, false);
+  assert.equal(idle.reason, 'idle-only');
+  const min = shouldMine(baseTemplate({ target: MAX_TARGET, min: true }), { idleOnly: true });
+  assert.equal(min.ok, true);
+});
+
+test('readConfig defaults to an 8-minute bounded run', () => {
+  const cfg = readConfig({ CHAIN_MINER_ADDR: ADDR });
+  assert.equal(cfg.maxMs, 480000);
+  assert.equal(cfg.refreshMs, 45000);
+  assert.equal(cfg.mode, 'solo');
+});
+
+test('bounded solo run hashes through normal difficulty and stops at the time limit', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32), target: NORMAL_TARGET, difficulty: 1023.984 } } };
+    }
+    if (body && body.template) return { json: { ok: true, template: baseTemplate() } };
+    return { status: 400, json: { ok: false, reason: 'unexpected' } };
+  }, async ({ url, calls }) => {
+    const started = Date.now();
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'solo',
+      maxMs: 1800,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 700,
+      workers: 2,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    const elapsed = Date.now() - started;
+    assert.equal(result.stop, 'time-limit');
+    assert.ok(result.hashes > 1000, `expected hashing, got ${result.hashes}`);
+    assert.ok(result.elapsedMs >= 1500, `elapsed ${result.elapsedMs}`);
+    assert.ok(elapsed < 6000, `run took too long: ${elapsed}`);
+    const posts = calls.filter((c) => c.method === 'POST');
+    const gets = calls.filter((c) => c.method === 'GET');
+    assert.equal(posts.filter((c) => c.body && c.body.template).length, 1);
+    assert.ok(gets.length >= 1 && gets.length <= 4, `tip refreshes ${gets.length}`);
+    assert.equal(posts.filter((c) => c.body && c.body.mine).length, 0);
+  });
+});
+
+test('solo miner submits a valid block when the target is easy', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) {
+      return { json: { ok: true, template: baseTemplate({ target: MAX_TARGET, min: true, difficulty: 1 }) } };
+    }
+    if (body && body.mine) {
+      return { json: { ok: true, block: { hash: '00', header: { height: 1071 } } } };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url, calls }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'solo',
+      maxMs: 4000,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 2000,
+      workers: 2,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'block-found');
+    assert.equal(result.blocks, 1);
+    assert.ok(calls.some((c) => c.body && c.body.mine && Number.isInteger(c.body.mine.nonce)));
+  });
+});
+
+test('tip change fetches a fresh template instead of mining stale work', async () => {
+  let tipHead = 'aa'.repeat(32);
+  let templates = 0;
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: tipHead === 'aa'.repeat(32) ? 1070 : 1071, head: tipHead } } };
+    }
+    if (body && body.template) {
+      templates++;
+      if (templates === 1) return { json: { ok: true, template: baseTemplate() } };
+      return {
+        json: {
+          ok: true,
+          template: baseTemplate({
+            id: 'fedcba9876543210',
+            height: 1072,
+            prev: 'cc'.repeat(32),
+          }),
+        },
+      };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url }) => {
+    setTimeout(() => { tipHead = 'cc'.repeat(32); }, 400);
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'solo',
+      maxMs: 1800,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 600,
+      workers: 1,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'time-limit');
+    assert.ok(templates >= 2, `templates fetched: ${templates}`);
+    assert.equal(result.height, 1072);
+  });
+});
+
+test('pool mode submits shares without polling on every hash slice', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) {
+      return { json: { ok: true, template: baseTemplate({ share: SHARE_TARGET, pool: true, miner: '9001' + '0'.repeat(32) + '9001' }) } };
+    }
+    if (body && body.shares) {
+      return { json: { ok: true, accepted: body.shares.length } };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url, calls }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'pool',
+      maxMs: 2500,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 800,
+      workers: 2,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'time-limit');
+    assert.ok(result.hashes > 1000);
+    const sharePosts = calls.filter((c) => c.body && c.body.shares);
+    assert.ok(sharePosts.length >= 1, 'expected at least one share batch');
+    assert.ok(sharePosts.length <= 6, `too many share submissions: ${sharePosts.length}`);
+    assert.ok(result.shares >= 1);
+  });
+});
+
+test('idle-only skips normal difficulty without hashing', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) return { json: { ok: true, template: baseTemplate() } };
+    return { status: 400, json: { ok: false } };
+  }, async ({ url }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'solo',
+      maxMs: 1500,
+      maxBlocks: 1,
+      idleOnly: true,
+      refreshMs: 1000,
+      workers: 1,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'idle-only');
+    assert.equal(result.hashes, 0);
+  });
+});
+
+test('dry-run hashes locally and never needs the site API', async () => {
+  const result = await runMiner({
+    addr: ADDR,
+    url: 'http://127.0.0.1:1',
+    mode: 'solo',
+    maxMs: 1200,
+    maxBlocks: 1,
+    idleOnly: false,
+    refreshMs: 500,
+    workers: 2,
+    dryRun: true,
+  }, { logEveryMs: 0 });
+  assert.equal(result.stop, 'time-limit');
+  assert.ok(result.hashes > 1000);
+  assert.equal(result.apiCalls, 0);
+});

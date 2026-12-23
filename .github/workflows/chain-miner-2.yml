@@ -10,7 +10,7 @@ on:
     inputs:
       max_ms:
         description: Max runtime budget in milliseconds
-        default: '45000'
+        default: '480000'
       max_blocks:
         description: Max blocks to mine this run
         default: '1'
@@ -32,7 +32,7 @@ permissions:
 jobs:
   mine:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 11
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +45,7 @@ jobs:
           CHAIN_MINER_ADDR: ${{ secrets.CHAIN_MINER_ADDR_2 }}
           CHAIN_MINER_URL: ${{ vars.CHAIN_MINER_URL || 'https://bitcoinsignalprocessing.com' }}
           CHAIN_MINER_MODE: ${{ github.event.inputs.mode || vars.CHAIN_MINER_MODE || 'solo' }}
-          CHAIN_MINER_MAX_MS: ${{ github.event.inputs.max_ms || vars.CHAIN_MINER_MAX_MS || '45000' }}
+          CHAIN_MINER_MAX_MS: ${{ github.event.inputs.max_ms || vars.CHAIN_MINER_MAX_MS || '480000' }}
           CHAIN_MINER_MAX_BLOCKS: ${{ github.event.inputs.max_blocks || vars.CHAIN_MINER_MAX_BLOCKS || '1' }}
+          CHAIN_MINER_REFRESH_MS: ${{ vars.CHAIN_MINER_REFRESH_MS || '45000' }}
         run: node scripts/chain-miner.mjs
