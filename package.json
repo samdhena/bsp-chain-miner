@@ -1,0 +1,8 @@
+{
+  "name": "bsp-chain-miner",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --check scripts/chain-miner.mjs"
+  }
+}
