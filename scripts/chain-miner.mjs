@@ -9,19 +9,28 @@
 //   CHAIN_MINER_ADDR         required 40-char hex wallet (unset → exit 0)
 //   CHAIN_MINER_URL          default https://bitcoinsignalprocessing.com
 //   CHAIN_MINER_MODE         solo (default) or pool
-//   CHAIN_MINER_MAX_MS       runtime budget, default 35000
+//   CHAIN_MINER_MAX_MS       runtime budget, default 480000 (8 minutes)
 //   CHAIN_MINER_MAX_BLOCKS   blocks per run, default 1
 //   CHAIN_MINER_IDLE_ONLY    if true, mine only while the 20-minute min-difficulty rule is active
+//   CHAIN_MINER_REFRESH_MS   tip/template refresh interval, default 45000
+//   CHAIN_MINER_WORKERS      hash worker threads, default = CPU count (capped at 8)
+//   CHAIN_MINER_DRY_RUN      if true, hash a synthetic normal-diff template and skip the site API
 
 import crypto from 'node:crypto';
+import os from 'node:os';
+import { Worker, isMainThread } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 
 export const ADDR_RE = /^[0-9a-fA-F]{40}$/;
 export const DEFAULT_URL = 'https://bitcoinsignalprocessing.com';
-export const DEFAULT_MAX_MS = 35000;
+export const DEFAULT_MAX_MS = 480000;
 export const DEFAULT_MAX_BLOCKS = 1;
+export const DEFAULT_REFRESH_MS = 45000;
 export const MAX_TARGET = '0000ffff' + '0'.repeat(56);
+export const NORMAL_TARGET = '0000003f' + 'f'.repeat(56);
+export const SHARE_TARGET = '00001' + 'f'.repeat(59);
 export const SHARE_BATCH = 60;
+export const MAX_WORKERS = 8;
 
 export function canon(o) {
   if (o === null || typeof o !== 'object') return JSON.stringify(o);
@@ -36,6 +45,26 @@ export function sha256dHex(text) {
 
 export function headerHash(h) {
   return sha256dHex(canon(h));
+}
+
+export function headerParts(tmpl, time) {
+  const v = tmpl && tmpl.v ? tmpl.v : 1;
+  return {
+    prefix: '{"height":' + JSON.stringify(tmpl.height)
+      + ',"merkle":' + JSON.stringify(tmpl.merkle)
+      + ',"miner":' + JSON.stringify(tmpl.miner)
+      + ',"nonce":',
+    suffix: ',"prev":' + JSON.stringify(tmpl.prev)
+      + ',"target":' + JSON.stringify(tmpl.target)
+      + ',"time":' + JSON.stringify(time)
+      + ',"tmpl":' + JSON.stringify(tmpl.tmpl)
+      + ',"v":' + JSON.stringify(v)
+      + '}',
+  };
+}
+
+export function hashHeader(prefix, nonce, suffix) {
+  return sha256dHex(prefix + nonce + suffix);
 }
 
 export function meetsTarget(hash, target) {
@@ -61,6 +90,11 @@ export function parsePositiveInt(value, fallback) {
   return Math.trunc(n);
 }
 
+export function defaultWorkerCount() {
+  const n = typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus() || []).length;
+  return Math.max(1, Math.min(MAX_WORKERS, n || 1));
+}
+
 export function expectedHashes(target) {
   const hex = String(target || '');
   if (!/^[0-9a-f]{64}$/.test(hex)) return Number.POSITIVE_INFINITY;
@@ -76,15 +110,11 @@ export function isMinDiff(template) {
   return String(template.target || '') === MAX_TARGET;
 }
 
-export function shouldMine(template, { idleOnly, maxMs, hashRate }) {
+export function shouldMine(template, { idleOnly } = {}) {
   if (!template || !template.target) return { ok: false, reason: 'no-template' };
   if (isMinDiff(template)) return { ok: true, reason: 'min-diff' };
   if (idleOnly) return { ok: false, reason: 'idle-only' };
-  const rate = hashRate > 0 ? hashRate : 100000;
-  const need = expectedHashes(template.target);
-  const budget = Math.max(1, Number(maxMs) || DEFAULT_MAX_MS);
-  if (need / rate * 1000 <= budget) return { ok: true, reason: 'solvable' };
-  return { ok: false, reason: 'too-hard' };
+  return { ok: true, reason: 'normal-diff' };
 }
 
 export function buildHeader(tmpl, nonce, time) {
@@ -115,6 +145,9 @@ export function readConfig(env = process.env) {
     maxMs: parsePositiveInt(env.CHAIN_MINER_MAX_MS, DEFAULT_MAX_MS),
     maxBlocks: parsePositiveInt(env.CHAIN_MINER_MAX_BLOCKS, DEFAULT_MAX_BLOCKS),
     idleOnly: parseBool(env.CHAIN_MINER_IDLE_ONLY, false),
+    refreshMs: parsePositiveInt(env.CHAIN_MINER_REFRESH_MS, DEFAULT_REFRESH_MS),
+    workers: parsePositiveInt(env.CHAIN_MINER_WORKERS, defaultWorkerCount()),
+    dryRun: parseBool(env.CHAIN_MINER_DRY_RUN, false),
   };
 }
 
@@ -129,6 +162,11 @@ function nowMs() {
   return Date.now();
 }
 
+export function formatRate(hashes, elapsedMs) {
+  const secs = Math.max(0.001, (Number(elapsedMs) || 0) / 1000);
+  return Math.max(0, Math.round((Number(hashes) || 0) / secs));
+}
+
 export function measureHashRate(sampleMs = 80) {
   const tmpl = {
     v: 2,
@@ -140,26 +178,29 @@ export function measureHashRate(sampleMs = 80) {
     miner: 'c'.repeat(40),
   };
   const time = '2026-01-01T00:00:01.000Z';
+  const { prefix, suffix } = headerParts(tmpl, time);
   const t0 = nowMs();
   let hashes = 0;
   while (nowMs() - t0 < sampleMs) {
-    headerHash(buildHeader(tmpl, hashes, time));
+    hashHeader(prefix, hashes, suffix);
     hashes++;
   }
   const elapsed = Math.max(1, nowMs() - t0);
   return Math.max(1, Math.round(hashes / (elapsed / 1000)));
 }
 
-export function mineNonce(tmpl, target, { deadline, startNonce = 0, time, checkEvery = 2048 } = {}) {
+export function mineNonce(tmpl, target, { deadline, startNonce = 0, stride = 1, time, checkEvery = 2048 } = {}) {
   const stamp = time || new Date().toISOString();
+  const { prefix, suffix } = headerParts(tmpl, stamp);
   let nonce = startNonce >>> 0;
+  const step = Math.max(1, stride || 1);
   let hashes = 0;
   const until = Number.isFinite(deadline) ? deadline : nowMs() + DEFAULT_MAX_MS;
   while (nowMs() < until) {
-    const hash = headerHash(buildHeader(tmpl, nonce, stamp));
+    const hash = hashHeader(prefix, nonce, suffix);
     hashes++;
     if (meetsTarget(hash, target)) return { found: true, nonce, hash, time: stamp, hashes };
-    nonce = (nonce + 1) >>> 0;
+    nonce = (nonce + step) >>> 0;
     if (hashes % checkEvery === 0 && nowMs() >= until) break;
   }
   return { found: false, nonce, time: stamp, hashes };
@@ -181,6 +222,27 @@ export async function fetchTemplate(cfg, fetchImpl = fetch) {
   return postScore(cfg.url, body, fetchImpl);
 }
 
+export async function fetchTip(cfg, fetchImpl = fetch) {
+  const res = await fetchImpl(cfg.url.replace(/\/+$/, '') + '/api/score', {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  let json = null;
+  try { json = await res.json(); } catch (_) { json = null; }
+  const chain = json && json.memoryChain;
+  if (!chain) return { status: res.status, tip: null, rateLimited: res.status === 429 };
+  return {
+    status: res.status,
+    rateLimited: res.status === 429,
+    tip: {
+      height: chain.height,
+      head: chain.head,
+      target: chain.target,
+      difficulty: chain.difficulty,
+    },
+  };
+}
+
 export async function submitMine(cfg, sol, fetchImpl = fetch) {
   return postScore(cfg.url, { mine: { id: sol.id, nonce: sol.nonce, time: sol.time } }, fetchImpl);
 }
@@ -197,17 +259,158 @@ function summary(state) {
     min: state.minDiff ? 1 : 0,
     difficulty: state.difficulty,
     hashes: state.hashes,
+    hps: formatRate(state.hashes, state.elapsedMs),
     elapsedMs: state.elapsedMs,
     blocks: state.blocks,
     shares: state.shares,
+    api: state.apiCalls,
+    workers: state.workers,
     stop: state.stop,
   });
+}
+
+function dryTemplate(cfg) {
+  const stamp = new Date().toISOString();
+  return {
+    id: 'dryrun0000000001',
+    v: 2,
+    height: 1,
+    prev: '0'.repeat(64),
+    merkle: '1'.repeat(64),
+    tmpl: stamp,
+    target: NORMAL_TARGET,
+    min: false,
+    miner: cfg.addr,
+    difficulty: 1023.984,
+    share: cfg.mode === 'pool' ? SHARE_TARGET : null,
+    pool: cfg.mode === 'pool',
+  };
+}
+
+function tipChanged(tmpl, tip) {
+  if (!tmpl || !tip) return false;
+  if (tip.head && tmpl.prev && tip.head !== tmpl.prev) return true;
+  if (tip.height != null && tmpl.height != null && Number(tip.height) + 1 !== Number(tmpl.height)) return true;
+  return false;
+}
+
+class HashPool {
+  constructor(size) {
+    this.size = Math.max(1, size || 1);
+    this.workers = [];
+    this.stopFlag = new SharedArrayBuffer(4);
+    this.stopView = new Int32Array(this.stopFlag);
+    this.jobId = 0;
+    this.mode = this.size > 1 ? 'threads' : 'inline';
+  }
+
+  async start() {
+    if (this.mode !== 'threads') return;
+    try {
+      for (let i = 0; i < this.size; i++) {
+        const worker = new Worker(new URL('./hash-worker.mjs', import.meta.url), {
+          workerData: { stopFlag: this.stopFlag },
+        });
+        this.workers.push(worker);
+      }
+    } catch (e) {
+      await this.close();
+      this.mode = 'inline';
+      this.size = 1;
+      logLine({ workers: 1, fallback: 'inline', reason: String((e && e.message) || e).slice(0, 80) });
+    }
+  }
+
+  halt() {
+    Atomics.store(this.stopView, 0, 1);
+  }
+
+  async mine(tmpl, { shareTarget, blockTarget, deadline, time, onHit }) {
+    Atomics.store(this.stopView, 0, 0);
+    const startNonce = crypto.randomBytes(4).readUInt32BE(0);
+    if (this.mode !== 'threads') {
+      return this.mineInline(tmpl, { shareTarget, blockTarget, deadline, time, startNonce, onHit });
+    }
+    const jobId = ++this.jobId;
+    let hashes = 0;
+    let pending = this.workers.length;
+    const hits = [];
+    return await new Promise((resolve, reject) => {
+      const finish = () => resolve({ hashes, hits, startNonce });
+      this.workers.forEach((worker, i) => {
+        const onMessage = (msg) => {
+          if (!msg || msg.jobId !== jobId) return;
+          if (msg.type === 'hit') {
+            hashes += msg.hashes || 0;
+            hits.push(msg);
+            if (onHit) onHit(msg);
+            if (msg.block) this.halt();
+          } else if (msg.type === 'done') {
+            hashes += msg.hashes || 0;
+            pending--;
+            worker.off('message', onMessage);
+            worker.off('error', onError);
+            if (pending <= 0) finish();
+          }
+        };
+        const onError = (err) => {
+          worker.off('message', onMessage);
+          reject(err);
+        };
+        worker.on('message', onMessage);
+        worker.on('error', onError);
+        worker.postMessage({
+          type: 'job',
+          jobId,
+          tmpl,
+          shareTarget,
+          blockTarget,
+          startNonce: (startNonce + i) >>> 0,
+          stride: this.workers.length,
+          time,
+          deadline,
+        });
+      });
+    });
+  }
+
+  mineInline(tmpl, { shareTarget, blockTarget, deadline, time, startNonce, onHit }) {
+    const stamp = time;
+    const { prefix, suffix } = headerParts(tmpl, stamp);
+    let nonce = startNonce >>> 0;
+    let hashes = 0;
+    let total = 0;
+    const hits = [];
+    while (nowMs() < deadline && Atomics.load(this.stopView, 0) === 0) {
+      const hash = hashHeader(prefix, nonce, suffix);
+      hashes++;
+      if (meetsTarget(hash, shareTarget)) {
+        const block = meetsTarget(hash, blockTarget);
+        const hit = { type: 'hit', nonce, hash, time: stamp, hashes, block };
+        hits.push(hit);
+        if (onHit) onHit(hit);
+        total += hashes;
+        hashes = 0;
+        if (block) break;
+      }
+      nonce = (nonce + 1) >>> 0;
+    }
+    return { hashes: total + hashes, hits, startNonce };
+  }
+
+  async close() {
+    this.halt();
+    const workers = this.workers.splice(0);
+    await Promise.all(workers.map((w) => w.terminate().catch(() => {})));
+  }
 }
 
 export async function runMiner(cfg, opts = {}) {
   const fetchImpl = opts.fetch || fetch;
   const started = nowMs();
   const deadline = started + cfg.maxMs;
+  const refreshMs = Math.max(1000, cfg.refreshMs || DEFAULT_REFRESH_MS);
+  const logEveryMs = opts.logEveryMs == null ? 15000 : opts.logEveryMs;
   const state = {
     mode: cfg.mode,
     height: '',
@@ -217,130 +420,236 @@ export async function runMiner(cfg, opts = {}) {
     elapsedMs: 0,
     blocks: 0,
     shares: 0,
+    apiCalls: 0,
+    workers: 1,
     stop: 'ok',
     exitCode: 0,
   };
+
+  const pool = new HashPool(opts.workers || cfg.workers || 1);
+  await pool.start();
+  state.workers = pool.size;
 
   logLine({
     start: 1,
     mode: cfg.mode,
     addr: maskAddr(cfg.addr),
-    url: cfg.url,
+    url: cfg.dryRun ? 'dry-run' : cfg.url,
     maxMs: cfg.maxMs,
     maxBlocks: cfg.maxBlocks,
     idleOnly: cfg.idleOnly ? 1 : 0,
+    refreshMs,
+    workers: state.workers,
+    dryRun: cfg.dryRun ? 1 : 0,
   });
 
-  const hashRate = opts.hashRate || measureHashRate(opts.sampleMs == null ? 80 : opts.sampleMs);
+  const pendingShares = [];
+  let lastProgress = started;
+  let tmpl = null;
+  let lastRefresh = 0;
 
-  while (state.blocks < cfg.maxBlocks && nowMs() < deadline) {
-    const got = await fetchTemplate(cfg, fetchImpl);
-    if (got.rateLimited) {
-      state.stop = 'rate-limited';
-      break;
+  const noteHashes = (n) => {
+    state.hashes += n || 0;
+    const now = nowMs();
+    if (logEveryMs > 0 && now - lastProgress >= logEveryMs) {
+      lastProgress = now;
+      logLine({
+        progress: 1,
+        hashes: state.hashes,
+        hps: formatRate(state.hashes, now - started),
+        elapsedMs: now - started,
+        height: state.height,
+        shares: state.shares,
+        blocks: state.blocks,
+      });
     }
-    const tmpl = got.json && got.json.template;
-    if (!tmpl || !tmpl.id) {
-      state.stop = got.json && got.json.reason ? String(got.json.reason) : 'no-template';
-      state.exitCode = got.status >= 500 ? 1 : 0;
-      break;
-    }
+  };
 
+  const applyTemplate = (next) => {
+    tmpl = next;
     state.height = tmpl.height;
     state.minDiff = isMinDiff(tmpl);
     state.difficulty = tmpl.difficulty != null ? tmpl.difficulty : '';
+    lastRefresh = nowMs();
     logLine({
       template: 1,
       height: tmpl.height,
       min: state.minDiff ? 1 : 0,
       difficulty: state.difficulty,
       target: String(tmpl.target || '').slice(0, 12),
+      share: tmpl.share ? String(tmpl.share).slice(0, 12) : '',
     });
+  };
 
-    const remaining = deadline - nowMs();
-    const decision = shouldMine(tmpl, { idleOnly: cfg.idleOnly, maxMs: remaining, hashRate });
-    if (!decision.ok) {
-      state.stop = decision.reason;
-      break;
+  const loadTemplate = async () => {
+    if (cfg.dryRun) {
+      applyTemplate(dryTemplate(cfg));
+      return true;
     }
-
-    if (cfg.mode === 'pool') {
-      const shareTarget = tmpl.share || tmpl.target;
-      const pending = [];
-      let nonce = crypto.randomBytes(4).readUInt32BE(0);
-      let foundBlock = false;
-      const stamp = new Date().toISOString();
-
-      const flush = async () => {
-        if (!pending.length) return { ok: true };
-        const batch = pending.splice(0, SHARE_BATCH);
-        const sent = await submitShares(cfg, batch, fetchImpl);
-        if (sent.rateLimited) return { rateLimited: true };
-        if (sent.json && sent.json.accepted) state.shares += Number(sent.json.accepted) || 0;
-        if (sent.json && sent.json.block) {
-          foundBlock = true;
-          state.blocks++;
-        }
-        if (sent.json && sent.json.template) return { stale: true, template: sent.json.template };
-        return { ok: true };
-      };
-
-      while (nowMs() < deadline && state.blocks < cfg.maxBlocks && !foundBlock) {
-        const left = deadline - nowMs();
-        const slice = Math.min(left, 1500);
-        const hit = mineNonce(tmpl, shareTarget, {
-          deadline: nowMs() + slice,
-          startNonce: nonce,
-          time: stamp,
-        });
-        state.hashes += hit.hashes;
-        nonce = (hit.nonce + 1) >>> 0;
-        if (hit.found) {
-          pending.push({ id: tmpl.id, nonce: hit.nonce, time: hit.time });
-          if (meetsTarget(hit.hash, tmpl.target) || pending.length >= SHARE_BATCH) {
-            const flushed = await flush();
-            if (flushed.rateLimited) { state.stop = 'rate-limited'; break; }
-            if (flushed.stale) break;
-          }
-        } else if (pending.length) {
-          const flushed = await flush();
-          if (flushed.rateLimited) { state.stop = 'rate-limited'; break; }
-          if (flushed.stale) break;
-        }
-      }
-      if (pending.length && state.stop !== 'rate-limited') {
-        const flushed = await flush();
-        if (flushed.rateLimited) state.stop = 'rate-limited';
-      }
-      if (state.stop === 'rate-limited') break;
-      if (!foundBlock && nowMs() >= deadline) { state.stop = 'time-budget'; break; }
-      continue;
-    }
-
-    const stamp = new Date().toISOString();
-    const startNonce = crypto.randomBytes(4).readUInt32BE(0);
-    const hit = mineNonce(tmpl, tmpl.target, { deadline, startNonce, time: stamp });
-    state.hashes += hit.hashes;
-    if (!hit.found) {
-      state.stop = 'time-budget';
-      break;
-    }
-    const submitted = await submitMine(cfg, { id: tmpl.id, nonce: hit.nonce, time: hit.time }, fetchImpl);
-    if (submitted.rateLimited) {
+    state.apiCalls++;
+    const got = await fetchTemplate(cfg, fetchImpl);
+    if (got.rateLimited) {
       state.stop = 'rate-limited';
-      break;
+      return false;
     }
-    if (submitted.json && submitted.json.ok && submitted.json.block) {
-      state.blocks++;
-      continue;
+    const next = got.json && got.json.template;
+    if (!next || !next.id) {
+      state.stop = got.json && got.json.reason ? String(got.json.reason) : 'no-template';
+      state.exitCode = got.status >= 500 ? 1 : 0;
+      return false;
     }
-    if (submitted.json && submitted.json.reason === 'stale') continue;
-    state.stop = (submitted.json && submitted.json.reason) || 'submit-failed';
-    break;
-  }
+    applyTemplate(next);
+    return true;
+  };
 
-  if (state.blocks >= cfg.maxBlocks && state.stop === 'ok') state.stop = 'max-blocks';
-  else if (nowMs() >= deadline && state.stop === 'ok') state.stop = 'time-budget';
+  const refreshWork = async ({ forceTemplate = false } = {}) => {
+    if (cfg.dryRun) {
+      lastRefresh = nowMs();
+      logLine({ refresh: 1, tip: 'dry-run' });
+      return true;
+    }
+    if (!forceTemplate && tmpl) {
+      state.apiCalls++;
+      const tipGot = await fetchTip(cfg, fetchImpl);
+      if (tipGot.rateLimited) {
+        state.stop = 'rate-limited';
+        return false;
+      }
+      if (tipGot.tip && !tipChanged(tmpl, tipGot.tip)) {
+        lastRefresh = nowMs();
+        logLine({ refresh: 1, tip: 'same', height: tipGot.tip.height, head: String(tipGot.tip.head || '').slice(0, 12) });
+        return true;
+      }
+      if (tipGot.tip && tipChanged(tmpl, tipGot.tip)) {
+        logLine({ tip: 'changed', height: tipGot.tip.height, head: String(tipGot.tip.head || '').slice(0, 12) });
+      }
+    }
+    return loadTemplate();
+  };
+
+  const flushShares = async () => {
+    if (!pendingShares.length) return { ok: true };
+    if (cfg.dryRun) {
+      state.shares += pendingShares.length;
+      pendingShares.length = 0;
+      return { ok: true };
+    }
+    const batch = pendingShares.splice(0, SHARE_BATCH);
+    state.apiCalls++;
+    const sent = await submitShares(cfg, batch, fetchImpl);
+    if (sent.rateLimited) return { rateLimited: true };
+    if (sent.json && sent.json.accepted) state.shares += Number(sent.json.accepted) || 0;
+    if (sent.json && sent.json.block) {
+      state.blocks++;
+      logLine({ block: 1, height: state.height, hashes: state.hashes });
+    }
+    if (sent.json && sent.json.template) return { stale: true, template: sent.json.template };
+    return { ok: true };
+  };
+
+  try {
+    if (!(await loadTemplate())) {
+      state.elapsedMs = nowMs() - started;
+      summary(state);
+      return state;
+    }
+
+    while (state.blocks < cfg.maxBlocks && nowMs() < deadline) {
+      const decision = shouldMine(tmpl, { idleOnly: cfg.idleOnly });
+      if (!decision.ok) {
+        state.stop = decision.reason;
+        break;
+      }
+
+      const stamp = new Date().toISOString();
+      const shareTarget = cfg.mode === 'pool' ? (tmpl.share || tmpl.target) : tmpl.target;
+      const sliceDeadline = Math.min(deadline, lastRefresh + refreshMs);
+      let blockHit = null;
+
+      const mined = await pool.mine(tmpl, {
+        shareTarget,
+        blockTarget: tmpl.target,
+        deadline: sliceDeadline,
+        time: stamp,
+        onHit: (hit) => {
+          if (hit.block) blockHit = hit;
+        },
+      });
+      noteHashes(mined.hashes);
+      for (const hit of mined.hits) {
+        if (cfg.mode === 'pool') pendingShares.push({ id: tmpl.id, nonce: hit.nonce, time: hit.time });
+        if (hit.block) blockHit = hit;
+      }
+
+      if (blockHit && cfg.mode === 'solo') {
+        if (cfg.dryRun) {
+          state.blocks++;
+          state.stop = 'block-found';
+          logLine({ block: 1, height: state.height, nonce: blockHit.nonce, dryRun: 1 });
+          break;
+        }
+        state.apiCalls++;
+        const submitted = await submitMine(cfg, { id: tmpl.id, nonce: blockHit.nonce, time: blockHit.time }, fetchImpl);
+        if (submitted.rateLimited) {
+          state.stop = 'rate-limited';
+          break;
+        }
+        if (submitted.json && submitted.json.ok && submitted.json.block) {
+          state.blocks++;
+          logLine({ block: 1, height: state.height, nonce: blockHit.nonce });
+          if (state.blocks >= cfg.maxBlocks) {
+            state.stop = 'block-found';
+            break;
+          }
+          if (!(await refreshWork({ forceTemplate: true }))) break;
+          continue;
+        }
+        if (submitted.json && (submitted.json.reason === 'stale' || submitted.json.template)) {
+          logLine({ tip: 'changed', reason: submitted.json.reason || 'stale' });
+          if (submitted.json.template) applyTemplate(submitted.json.template);
+          else if (!(await refreshWork({ forceTemplate: true }))) break;
+          continue;
+        }
+        state.stop = (submitted.json && submitted.json.reason) || 'submit-failed';
+        break;
+      }
+
+      if (cfg.mode === 'pool' && (pendingShares.length >= SHARE_BATCH || (blockHit && pendingShares.length) || nowMs() >= deadline || nowMs() >= lastRefresh + refreshMs)) {
+        const flushed = await flushShares();
+        if (flushed.rateLimited) {
+          state.stop = 'rate-limited';
+          break;
+        }
+        if (flushed.stale) {
+          logLine({ tip: 'changed', reason: 'stale-share' });
+          applyTemplate(flushed.template);
+          continue;
+        }
+        if (state.blocks >= cfg.maxBlocks) {
+          state.stop = 'block-found';
+          break;
+        }
+      }
+
+      if (nowMs() >= deadline) break;
+
+      if (nowMs() >= lastRefresh + refreshMs) {
+        if (!(await refreshWork())) break;
+      }
+    }
+
+    if (cfg.mode === 'pool' && pendingShares.length && state.stop !== 'rate-limited') {
+      const flushed = await flushShares();
+      if (flushed.rateLimited) state.stop = 'rate-limited';
+      else if (flushed.stale && state.stop === 'ok') state.stop = 'tip-changed';
+    }
+
+    if (state.blocks >= cfg.maxBlocks && (state.stop === 'ok' || state.stop === 'block-found')) state.stop = 'block-found';
+    else if (nowMs() >= deadline && state.stop === 'ok') state.stop = 'time-limit';
+    else if (state.stop === 'ok') state.stop = 'time-limit';
+  } finally {
+    await pool.close();
+  }
 
   state.elapsedMs = nowMs() - started;
   summary(state);
@@ -367,7 +676,7 @@ export async function main(env = process.env, opts = {}) {
   }
 }
 
-const isDirect = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isDirect = isMainThread && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isDirect) {
   const result = await main();
   process.exit(result.exitCode || 0);

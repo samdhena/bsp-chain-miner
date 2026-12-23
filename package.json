@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --check scripts/chain-miner.mjs"
+    "test": "node --test scripts/chain-miner.test.mjs",
+    "check": "node --check scripts/chain-miner.mjs && node --check scripts/hash-worker.mjs"
   }
 }
