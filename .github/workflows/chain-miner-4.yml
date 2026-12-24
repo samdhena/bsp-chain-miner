@@ -43,6 +43,7 @@ jobs:
       - name: Mine
         env:
           CHAIN_MINER_ADDR: ${{ secrets.CHAIN_MINER_ADDR_4 }}
+          CHAIN_MINER_FALLBACK_ADDR: ${{ secrets.CHAIN_MINER_ADDR }}
           CHAIN_MINER_URL: ${{ vars.CHAIN_MINER_URL || 'https://bitcoinsignalprocessing.com' }}
           CHAIN_MINER_MODE: ${{ github.event.inputs.mode || vars.CHAIN_MINER_MODE || 'pool' }}
           CHAIN_MINER_MAX_MS: ${{ github.event.inputs.max_ms || vars.CHAIN_MINER_MAX_MS || '480000' }}

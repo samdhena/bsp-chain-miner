@@ -14,6 +14,7 @@ import {
   headerParts,
   main,
   readConfig,
+  resolveMinerAddr,
   runMiner,
   shouldMine,
 } from './chain-miner.mjs';
@@ -321,6 +322,72 @@ test('the pool payout address cannot be used as a miner wallet', async () => {
   assert.equal(result.exitCode, 1);
   assert.equal(result.reason, 'pool-worker-required');
   assert.equal(hits, 0);
+});
+
+test('pool mode uses a valid fallback addr when the primary addr is the pool payout address', async () => {
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  try {
+    await withMock(async ({ req, body }) => {
+      if (req.method === 'GET') {
+        return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+      }
+      if (body && body.template) {
+        assert.equal(body.template.addr, ADDR);
+        assert.equal(body.template.solo, false);
+        return { json: { ok: true, template: baseTemplate({ share: SHARE_TARGET, pool: true, miner: POOL_ADDR }) } };
+      }
+      if (body && body.shares) return { json: { ok: true, accepted: body.shares.length } };
+      return { status: 400, json: { ok: false } };
+    }, async ({ url, calls }) => {
+      const result = await main({
+        CHAIN_MINER_ADDR: POOL_ADDR,
+        CHAIN_MINER_FALLBACK_ADDR: ADDR,
+        CHAIN_MINER_MODE: 'pool',
+        CHAIN_MINER_URL: url,
+        CHAIN_MINER_MAX_MS: '1600',
+        CHAIN_MINER_MAX_BLOCKS: '1',
+        CHAIN_MINER_REFRESH_MS: '700',
+        CHAIN_MINER_WORKERS: '1',
+      }, { logEveryMs: 0 });
+      assert.notEqual(result.reason, 'pool-worker-required');
+      assert.equal(result.exitCode || 0, 0);
+      assert.ok(result.hashes > 0, `expected hashing after fallback, got ${result.hashes}`);
+      const templatePosts = calls.filter((c) => c.body && c.body.template);
+      assert.ok(templatePosts.length >= 1);
+      assert.equal(templatePosts[0].body.template.addr, ADDR);
+    });
+  } finally {
+    console.log = origLog;
+  }
+  const joined = logs.join('\n');
+  assert.match(joined, /fallback_addr_used=1/);
+  assert.equal(joined.includes(POOL_ADDR), false);
+  assert.equal(joined.includes(ADDR), false);
+  const resolved = resolveMinerAddr(readConfig({
+    CHAIN_MINER_ADDR: POOL_ADDR,
+    CHAIN_MINER_FALLBACK_ADDR: ADDR,
+    CHAIN_MINER_MODE: 'pool',
+  }));
+  assert.equal(resolved.addr, ADDR);
+  assert.equal(resolved.fallbackUsed, true);
+});
+
+test('pool mode exits pool-worker-required when primary is the pool addr and fallback is missing or pool', async () => {
+  for (const fallback of ['', POOL_ADDR]) {
+    let hits = 0;
+    const result = await main({
+      CHAIN_MINER_ADDR: POOL_ADDR,
+      CHAIN_MINER_FALLBACK_ADDR: fallback,
+      CHAIN_MINER_MODE: 'pool',
+    }, {
+      fetch: async () => { hits++; throw new Error('fetch'); },
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.reason, 'pool-worker-required');
+    assert.equal(hits, 0);
+  }
 });
 
 test('idle-only skips normal difficulty without hashing', async () => {

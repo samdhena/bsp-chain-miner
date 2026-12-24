@@ -7,6 +7,7 @@
 // goes back as { shares }. Zero npm dependencies — Node crypto + fetch only.
 //
 //   CHAIN_MINER_ADDR         required 40-char hex member wallet (unset → exit 0)
+//   CHAIN_MINER_FALLBACK_ADDR  pool-mode fallback member wallet when ADDR is empty or the pool payout address
 //   CHAIN_MINER_URL          default https://bitcoinsignalprocessing.com
 //   CHAIN_MINER_MODE         pool (default) or solo
 //   CHAIN_MINER_MAX_MS       runtime budget, default 480000 (8 minutes)
@@ -133,13 +134,24 @@ export function buildHeader(tmpl, nonce, time) {
   };
 }
 
+export function isPoolAddr(addr) {
+  return String(addr || '').toLowerCase() === POOL_ADDR;
+}
+
+export function isMemberAddr(addr) {
+  const a = String(addr || '').trim();
+  return ADDR_RE.test(a) && !isPoolAddr(a);
+}
+
 export function readConfig(env = process.env) {
   const rawAddr = env.CHAIN_MINER_ADDR == null ? '' : String(env.CHAIN_MINER_ADDR).trim();
+  const rawFallback = env.CHAIN_MINER_FALLBACK_ADDR == null ? '' : String(env.CHAIN_MINER_FALLBACK_ADDR).trim();
   const modeRaw = String(env.CHAIN_MINER_MODE || DEFAULT_MODE).trim().toLowerCase();
   const mode = modeRaw === 'solo' ? 'solo' : 'pool';
   const url = String(env.CHAIN_MINER_URL || DEFAULT_URL).replace(/\/+$/, '') || DEFAULT_URL;
   return {
     addr: rawAddr,
+    fallbackAddr: rawFallback,
     missingAddr: rawAddr === '',
     invalidAddr: rawAddr !== '' && !ADDR_RE.test(rawAddr),
     url,
@@ -151,6 +163,32 @@ export function readConfig(env = process.env) {
     workers: parsePositiveInt(env.CHAIN_MINER_WORKERS, defaultWorkerCount()),
     dryRun: parseBool(env.CHAIN_MINER_DRY_RUN, false),
   };
+}
+
+export function resolveMinerAddr(cfg) {
+  const primary = String(cfg.addr || '').trim();
+  const fallback = String(cfg.fallbackAddr || '').trim();
+  const primaryMember = isMemberAddr(primary);
+  if (primaryMember) {
+    return { addr: primary.toLowerCase(), fallbackUsed: false };
+  }
+  const canFallback = cfg.mode === 'pool' && (primary === '' || isPoolAddr(primary));
+  if (canFallback && isMemberAddr(fallback)) {
+    return { addr: fallback.toLowerCase(), fallbackUsed: true };
+  }
+  if (primary === '' && fallback === '') {
+    return { skip: true, reason: 'CHAIN_MINER_ADDR-unset' };
+  }
+  if (primary !== '' && !ADDR_RE.test(primary) && !(canFallback && fallback !== '')) {
+    return { invalid: true, reason: 'CHAIN_MINER_ADDR-invalid' };
+  }
+  if (cfg.mode === 'pool' && (primary === '' || isPoolAddr(primary) || isPoolAddr(fallback) || fallback === '')) {
+    return { invalid: true, reason: 'pool-worker-required' };
+  }
+  if (isPoolAddr(primary)) {
+    return { invalid: true, reason: 'pool-worker-required' };
+  }
+  return { invalid: true, reason: 'CHAIN_MINER_ADDR-invalid' };
 }
 
 export function logLine(fields) {
@@ -217,10 +255,6 @@ async function postScore(url, body, fetchImpl) {
   let json = null;
   try { json = await res.json(); } catch (_) { json = null; }
   return { status: res.status, json, rateLimited: res.status === 429 };
-}
-
-export function isPoolAddr(addr) {
-  return String(addr || '').toLowerCase() === POOL_ADDR;
 }
 
 export async function fetchTemplate(cfg, fetchImpl = fetch) {
@@ -669,22 +703,27 @@ export async function runMiner(cfg, opts = {}) {
 
 export async function main(env = process.env, opts = {}) {
   const cfg = readConfig(env);
-  if (cfg.missingAddr) {
+  const resolved = resolveMinerAddr(cfg);
+  if (resolved.skip) {
     logLine({ skip: 1, reason: 'CHAIN_MINER_ADDR-unset', hint: 'set-the-GitHub-Actions-secret-CHAIN_MINER_ADDR' });
     return { exitCode: 0, skipped: true };
   }
-  if (cfg.invalidAddr) {
+  if (resolved.reason === 'CHAIN_MINER_ADDR-invalid') {
     logLine({ error: 1, reason: 'CHAIN_MINER_ADDR-invalid', expect: '40-hex-chars' });
     return { exitCode: 1, invalid: true };
   }
-  cfg.addr = cfg.addr.toLowerCase();
-  if (isPoolAddr(cfg.addr)) {
+  if (resolved.reason === 'pool-worker-required') {
     logLine({
       error: 1,
       reason: 'pool-worker-required',
       hint: 'set-CHAIN_MINER_ADDR-to-a-member-wallet',
     });
     return { exitCode: 1, invalid: true, reason: 'pool-worker-required' };
+  }
+  cfg.addr = resolved.addr;
+  cfg.fallbackUsed = resolved.fallbackUsed;
+  if (resolved.fallbackUsed) {
+    logLine({ fallback_addr_used: 1, addr: maskAddr(cfg.addr) });
   }
   try {
     const result = await runMiner(cfg, opts);
