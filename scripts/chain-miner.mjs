@@ -6,9 +6,9 @@
 // template target. Solo solutions go back as POST /api/score { mine }; pool work
 // goes back as { shares }. Zero npm dependencies — Node crypto + fetch only.
 //
-//   CHAIN_MINER_ADDR         required 40-char hex wallet (unset → exit 0)
+//   CHAIN_MINER_ADDR         required 40-char hex member wallet (unset → exit 0)
 //   CHAIN_MINER_URL          default https://bitcoinsignalprocessing.com
-//   CHAIN_MINER_MODE         solo (default) or pool
+//   CHAIN_MINER_MODE         pool (default) or solo
 //   CHAIN_MINER_MAX_MS       runtime budget, default 480000 (8 minutes)
 //   CHAIN_MINER_MAX_BLOCKS   blocks per run, default 1
 //   CHAIN_MINER_IDLE_ONLY    if true, mine only while the 20-minute min-difficulty rule is active
@@ -22,7 +22,9 @@ import { Worker, isMainThread } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 
 export const ADDR_RE = /^[0-9a-fA-F]{40}$/;
+export const POOL_ADDR = '9001' + '0'.repeat(32) + '9001';
 export const DEFAULT_URL = 'https://bitcoinsignalprocessing.com';
+export const DEFAULT_MODE = 'pool';
 export const DEFAULT_MAX_MS = 480000;
 export const DEFAULT_MAX_BLOCKS = 1;
 export const DEFAULT_REFRESH_MS = 45000;
@@ -133,8 +135,8 @@ export function buildHeader(tmpl, nonce, time) {
 
 export function readConfig(env = process.env) {
   const rawAddr = env.CHAIN_MINER_ADDR == null ? '' : String(env.CHAIN_MINER_ADDR).trim();
-  const modeRaw = String(env.CHAIN_MINER_MODE || 'solo').trim().toLowerCase();
-  const mode = modeRaw === 'pool' ? 'pool' : 'solo';
+  const modeRaw = String(env.CHAIN_MINER_MODE || DEFAULT_MODE).trim().toLowerCase();
+  const mode = modeRaw === 'solo' ? 'solo' : 'pool';
   const url = String(env.CHAIN_MINER_URL || DEFAULT_URL).replace(/\/+$/, '') || DEFAULT_URL;
   return {
     addr: rawAddr,
@@ -215,6 +217,10 @@ async function postScore(url, body, fetchImpl) {
   let json = null;
   try { json = await res.json(); } catch (_) { json = null; }
   return { status: res.status, json, rateLimited: res.status === 429 };
+}
+
+export function isPoolAddr(addr) {
+  return String(addr || '').toLowerCase() === POOL_ADDR;
 }
 
 export async function fetchTemplate(cfg, fetchImpl = fetch) {
@@ -498,6 +504,11 @@ export async function runMiner(cfg, opts = {}) {
       state.exitCode = got.status >= 500 ? 1 : 0;
       return false;
     }
+    if (cfg.mode === 'pool' && next.pool !== true) {
+      state.stop = 'not-pool-template';
+      state.exitCode = 1;
+      return false;
+    }
     applyTemplate(next);
     return true;
   };
@@ -667,6 +678,14 @@ export async function main(env = process.env, opts = {}) {
     return { exitCode: 1, invalid: true };
   }
   cfg.addr = cfg.addr.toLowerCase();
+  if (isPoolAddr(cfg.addr)) {
+    logLine({
+      error: 1,
+      reason: 'pool-worker-required',
+      hint: 'set-CHAIN_MINER_ADDR-to-a-member-wallet',
+    });
+    return { exitCode: 1, invalid: true, reason: 'pool-worker-required' };
+  }
   try {
     const result = await runMiner(cfg, opts);
     return result;
