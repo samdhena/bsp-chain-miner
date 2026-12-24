@@ -4,12 +4,15 @@ import http from 'node:http';
 import {
   NORMAL_TARGET,
   MAX_TARGET,
+  POOL_ADDR,
   SHARE_TARGET,
   buildHeader,
   canon,
+  fetchTemplate,
   hashHeader,
   headerHash,
   headerParts,
+  main,
   readConfig,
   runMiner,
   shouldMine,
@@ -87,11 +90,13 @@ test('shouldMine keeps hashing at normal difficulty', () => {
   assert.equal(min.ok, true);
 });
 
-test('readConfig defaults to an 8-minute bounded run', () => {
+test('readConfig defaults to pool mode and an 8-minute bounded run', () => {
   const cfg = readConfig({ CHAIN_MINER_ADDR: ADDR });
   assert.equal(cfg.maxMs, 480000);
   assert.equal(cfg.refreshMs, 45000);
-  assert.equal(cfg.mode, 'solo');
+  assert.equal(cfg.mode, 'pool');
+  assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_MODE: 'solo' }).mode, 'solo');
+  assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_MODE: 'POOL' }).mode, 'pool');
 });
 
 test('bounded solo run hashes through normal difficulty and stops at the time limit', async () => {
@@ -198,16 +203,21 @@ test('tip change fetches a fresh template instead of mining stale work', async (
   });
 });
 
-test('pool mode submits shares without polling on every hash slice', async () => {
+test('pool mode requests a pool template and submits shares without polling on every hash slice', async () => {
   await withMock(async ({ req, body }) => {
     if (req.method === 'GET') {
       return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
     }
     if (body && body.template) {
-      return { json: { ok: true, template: baseTemplate({ share: SHARE_TARGET, pool: true, miner: '9001' + '0'.repeat(32) + '9001' }) } };
+      assert.equal(body.template.solo, false);
+      assert.equal(body.template.addr, ADDR);
+      return { json: { ok: true, template: baseTemplate({ share: SHARE_TARGET, pool: true, miner: POOL_ADDR }) } };
     }
     if (body && body.shares) {
       return { json: { ok: true, accepted: body.shares.length } };
+    }
+    if (body && body.mine) {
+      return { status: 400, json: { ok: false, reason: 'pool-work-must-submit-shares' } };
     }
     return { status: 400, json: { ok: false } };
   }, async ({ url, calls }) => {
@@ -224,11 +234,93 @@ test('pool mode submits shares without polling on every hash slice', async () =>
     }, { logEveryMs: 0 });
     assert.equal(result.stop, 'time-limit');
     assert.ok(result.hashes > 1000);
+    const templatePosts = calls.filter((c) => c.body && c.body.template);
+    assert.ok(templatePosts.length >= 1);
+    assert.equal(templatePosts[0].body.template.solo, false);
     const sharePosts = calls.filter((c) => c.body && c.body.shares);
     assert.ok(sharePosts.length >= 1, 'expected at least one share batch');
     assert.ok(sharePosts.length <= 6, `too many share submissions: ${sharePosts.length}`);
+    assert.equal(calls.filter((c) => c.body && c.body.mine).length, 0);
     assert.ok(result.shares >= 1);
   });
+});
+
+test('pool miner submits a found block as shares, not a solo mine', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) {
+      return { json: { ok: true, template: baseTemplate({ target: MAX_TARGET, share: MAX_TARGET, min: true, difficulty: 1, pool: true, miner: POOL_ADDR }) } };
+    }
+    if (body && body.shares) {
+      return { json: { ok: true, accepted: body.shares.length, block: { hash: '00', header: { height: 1071 } } } };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url, calls }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'pool',
+      maxMs: 4000,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 2000,
+      workers: 2,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'block-found');
+    assert.equal(result.blocks, 1);
+    assert.ok(calls.some((c) => c.body && Array.isArray(c.body.shares) && c.body.shares.length >= 1));
+    assert.equal(calls.filter((c) => c.body && c.body.mine).length, 0);
+  });
+});
+
+test('pool mode rejects a solo template instead of submitting mine work', async () => {
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) return { json: { ok: true, template: baseTemplate({ pool: false, share: null }) } };
+    return { status: 400, json: { ok: false } };
+  }, async ({ url, calls }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'pool',
+      maxMs: 1500,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 1000,
+      workers: 1,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'not-pool-template');
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.hashes, 0);
+    assert.equal(calls.filter((c) => c.body && (c.body.mine || c.body.shares)).length, 0);
+  });
+});
+
+test('fetchTemplate asks for a pool template by default', async () => {
+  await withMock(async ({ body }) => {
+    assert.equal(body.template.solo, false);
+    return { json: { ok: true, template: baseTemplate({ pool: true, share: SHARE_TARGET, miner: POOL_ADDR }) } };
+  }, async ({ url }) => {
+    const cfg = readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_URL: url });
+    const got = await fetchTemplate(cfg);
+    assert.equal(got.json.template.pool, true);
+  });
+});
+
+test('the pool payout address cannot be used as a miner wallet', async () => {
+  let hits = 0;
+  const result = await main({ CHAIN_MINER_ADDR: POOL_ADDR, CHAIN_MINER_MODE: 'pool' }, {
+    fetch: async () => { hits++; throw new Error('fetch'); },
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.reason, 'pool-worker-required');
+  assert.equal(hits, 0);
 });
 
 test('idle-only skips normal difficulty without hashing', async () => {
@@ -259,7 +351,7 @@ test('dry-run hashes locally and never needs the site API', async () => {
   const result = await runMiner({
     addr: ADDR,
     url: 'http://127.0.0.1:1',
-    mode: 'solo',
+    mode: 'pool',
     maxMs: 1200,
     maxBlocks: 1,
     idleOnly: false,

@@ -15,12 +15,12 @@ on:
         description: Max blocks to mine this run
         default: '1'
       mode:
-        description: solo or pool
-        default: solo
+        description: pool or solo
+        default: pool
         type: choice
         options:
-          - solo
           - pool
+          - solo
 
 concurrency:
   group: chain-miner-2
@@ -44,7 +44,7 @@ jobs:
         env:
           CHAIN_MINER_ADDR: ${{ secrets.CHAIN_MINER_ADDR_2 }}
           CHAIN_MINER_URL: ${{ vars.CHAIN_MINER_URL || 'https://bitcoinsignalprocessing.com' }}
-          CHAIN_MINER_MODE: ${{ github.event.inputs.mode || vars.CHAIN_MINER_MODE || 'solo' }}
+          CHAIN_MINER_MODE: ${{ github.event.inputs.mode || vars.CHAIN_MINER_MODE || 'pool' }}
           CHAIN_MINER_MAX_MS: ${{ github.event.inputs.max_ms || vars.CHAIN_MINER_MAX_MS || '480000' }}
           CHAIN_MINER_MAX_BLOCKS: ${{ github.event.inputs.max_blocks || vars.CHAIN_MINER_MAX_BLOCKS || '1' }}
           CHAIN_MINER_REFRESH_MS: ${{ vars.CHAIN_MINER_REFRESH_MS || '45000' }}
