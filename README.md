@@ -16,7 +16,7 @@ The miners default to **pool** mode so they stay compatible with the Signal Chai
 The miner fetches a template at startup and refreshes the chain tip about every 45 seconds so stale work is dropped without polling the site API in a tight loop. Hashing uses worker threads when the runner has more than one core.
 
 ## Setup
-Add each 40-character hex Signal Chain **member** wallet address under **Settings → Secrets and variables → Actions**. Pool templates credit shares to that member wallet; the pool payout address (`9001…9001`) is not a valid miner secret. Any miner whose secret is unset logs a skip and exits `0`.
+Add each 40-character hex Signal Chain **member** wallet address under **Settings → Secrets and variables → Actions**. Pool templates credit shares to that member wallet; the pool payout address (`9001…9001`) is not a valid miner secret. Miners 2–4 pass `CHAIN_MINER_ADDR` as `CHAIN_MINER_FALLBACK_ADDR`, so a staggered miner whose own secret is empty or set to the pool payout address mines as the primary member wallet and logs `fallback_addr_used=1`. If both the primary and fallback addresses are missing or equal to the pool payout address, the run exits with `pool-worker-required`. Any miner whose secret is unset and has no fallback logs a skip and exits `0`.
 
 ## Local dry-run
 ```bash
