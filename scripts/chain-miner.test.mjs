@@ -5,7 +5,9 @@ import {
   NORMAL_TARGET,
   MAX_TARGET,
   POOL_ADDR,
+  SHARE_BATCH,
   SHARE_TARGET,
+  blockMatchesSolution,
   buildHeader,
   canon,
   fetchTemplate,
@@ -42,7 +44,17 @@ async function withMock(handler, fn) {
     const raw = Buffer.concat(chunks).toString('utf8');
     const body = raw ? JSON.parse(raw) : null;
     calls.push({ method: req.method, url: req.url, body });
-    const out = await handler({ req, body, calls });
+    let out;
+    try {
+      out = await handler({ req, body, calls });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, reason: String((err && err.message) || err).slice(0, 80) }));
+      }
+      return;
+    }
+    if (out && out.hangMs) await new Promise((resolve) => setTimeout(resolve, out.hangMs));
     res.writeHead(out.status || 200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(out.json ?? {}));
   });
@@ -96,6 +108,10 @@ test('readConfig defaults to pool mode and an 8-minute bounded run', () => {
   assert.equal(cfg.maxMs, 480000);
   assert.equal(cfg.refreshMs, 45000);
   assert.equal(cfg.mode, 'pool');
+  assert.equal(cfg.shareBatch, SHARE_BATCH);
+  assert.equal(SHARE_BATCH, 10);
+  assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_SHARE_BATCH: '7' }).shareBatch, 7);
+  assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_SHARE_BATCH: '99' }).shareBatch, 60);
   assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_MODE: 'solo' }).mode, 'solo');
   assert.equal(readConfig({ CHAIN_MINER_ADDR: ADDR, CHAIN_MINER_MODE: 'POOL' }).mode, 'pool');
 });
@@ -212,7 +228,7 @@ test('pool mode requests a pool template and submits shares without polling on e
     if (body && body.template) {
       assert.equal(body.template.solo, false);
       assert.equal(body.template.addr, ADDR);
-      return { json: { ok: true, template: baseTemplate({ share: SHARE_TARGET, pool: true, miner: POOL_ADDR }) } };
+      return { json: { ok: true, template: baseTemplate({ share: '0000f' + 'f'.repeat(59), pool: true, miner: POOL_ADDR }) } };
     }
     if (body && body.shares) {
       return { json: { ok: true, accepted: body.shares.length } };
@@ -240,7 +256,7 @@ test('pool mode requests a pool template and submits shares without polling on e
     assert.equal(templatePosts[0].body.template.solo, false);
     const sharePosts = calls.filter((c) => c.body && c.body.shares);
     assert.ok(sharePosts.length >= 1, 'expected at least one share batch');
-    assert.ok(sharePosts.length <= 6, `too many share submissions: ${sharePosts.length}`);
+    assert.ok(sharePosts.every((c) => c.body.shares.length <= SHARE_BATCH), 'share batches must stay within the configured size');
     assert.equal(calls.filter((c) => c.body && c.body.mine).length, 0);
     assert.ok(result.shares >= 1);
   });
@@ -272,7 +288,9 @@ test('pool miner submits a found block as shares, not a solo mine', async () => 
     }, { logEveryMs: 0 });
     assert.equal(result.stop, 'block-found');
     assert.equal(result.blocks, 1);
-    assert.ok(calls.some((c) => c.body && Array.isArray(c.body.shares) && c.body.shares.length >= 1));
+    const sharePosts = calls.filter((c) => c.body && Array.isArray(c.body.shares));
+    assert.ok(sharePosts.length >= 1);
+    assert.equal(sharePosts[0].body.shares.length, 1, 'block solution must be submitted alone and first');
     assert.equal(calls.filter((c) => c.body && c.body.mine).length, 0);
   });
 });
@@ -429,4 +447,227 @@ test('dry-run hashes locally and never needs the site API', async () => {
   assert.equal(result.stop, 'time-limit');
   assert.ok(result.hashes > 1000);
   assert.equal(result.apiCalls, 0);
+});
+
+test('blockMatchesSolution accepts our hash or wallet at that height', () => {
+  const block = {
+    hash: '000000abc',
+    header: { height: 1071, miner: POOL_ADDR },
+    txs: [{ worker: ADDR }],
+  };
+  assert.equal(blockMatchesSolution(block, { hash: '000000abc', addr: ADDR, height: 1071 }), true);
+  assert.equal(blockMatchesSolution(block, { hash: 'ffff', addr: ADDR, height: 1071 }), true);
+  assert.equal(blockMatchesSolution(block, { hash: 'ffff', addr: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', height: 1071 }), false);
+  assert.equal(blockMatchesSolution(block, { hash: '000000abc', addr: ADDR, height: 1072 }), false);
+});
+
+test('pool miner counts a block when submit fails but the chain already has our wallet', async () => {
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  try {
+    await withMock(async ({ req, body }) => {
+      if (req.method === 'GET' && String(req.url || '').includes('chain=1')) {
+        return {
+          json: {
+            ok: true,
+            blocks: [{
+              hash: '000000deadbeef',
+              header: { height: 1071, miner: POOL_ADDR },
+              txs: [{ type: 'coinbase', to: POOL_ADDR, worker: ADDR }],
+            }],
+          },
+        };
+      }
+      if (req.method === 'GET') {
+        return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+      }
+      if (body && body.template) {
+        return { json: { ok: true, template: baseTemplate({ target: MAX_TARGET, share: MAX_TARGET, min: true, difficulty: 1, pool: true, miner: POOL_ADDR }) } };
+      }
+      if (body && body.shares) {
+        return { status: 500, json: { ok: false, reason: 'chain error' } };
+      }
+      return { status: 400, json: { ok: false } };
+    }, async ({ url, calls }) => {
+      const result = await runMiner({
+        addr: ADDR,
+        url,
+        mode: 'pool',
+        maxMs: 4000,
+        maxBlocks: 1,
+        idleOnly: false,
+        refreshMs: 2000,
+        workers: 1,
+        shareBatch: 10,
+        dryRun: false,
+      }, { logEveryMs: 0, staleBackoffMs: 0 });
+      assert.equal(result.stop, 'block-found');
+      assert.equal(result.blocks, 1);
+      const sharePosts = calls.filter((c) => c.body && Array.isArray(c.body.shares));
+      assert.equal(sharePosts[0].body.shares.length, 1);
+    });
+  } finally {
+    console.log = origLog;
+  }
+  const joined = logs.join('\n');
+  assert.match(joined, /apiFail=1/);
+  assert.match(joined, /status=500/);
+  assert.match(joined, /reason=chain-error/);
+  assert.equal(joined.includes(ADDR), false);
+});
+
+test('solo miner counts a block when the submit request times out but the tip hash matches', async () => {
+  let solvedHash = '';
+  let issued = null;
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET' && String(req.url || '').includes('chain=1')) {
+      return {
+        json: {
+          ok: true,
+          blocks: [{ hash: solvedHash, header: { height: 1071, miner: ADDR }, txs: [{ worker: ADDR }] }],
+        },
+      };
+    }
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: solvedHash ? 1071 : 1070, head: solvedHash || 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) {
+      issued = baseTemplate({ target: MAX_TARGET, min: true, difficulty: 1 });
+      return { json: { ok: true, template: issued } };
+    }
+    if (body && body.mine) {
+      solvedHash = headerHash(buildHeader(issued, body.mine.nonce, body.mine.time));
+      return { hangMs: 250, json: { ok: true, block: { hash: solvedHash, header: { height: 1071 } } } };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'solo',
+      maxMs: 4000,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 2000,
+      requestTimeoutMs: 60,
+      workers: 1,
+      dryRun: false,
+    }, { logEveryMs: 0 });
+    assert.equal(result.stop, 'block-found');
+    assert.equal(result.blocks, 1);
+    assert.ok(solvedHash);
+  });
+});
+
+test('stale shares are dropped and retried only after backoff with a fresh template', async () => {
+  let templates = 0;
+  const sleeps = [];
+  await withMock(async ({ req, body }) => {
+    if (req.method === 'GET') {
+      return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+    }
+    if (body && body.template) {
+      templates++;
+      return {
+        json: {
+          ok: true,
+          template: baseTemplate({
+            id: templates === 1 ? '0123456789abcdef' : 'fedcba9876543210',
+            share: '0000f' + 'f'.repeat(59),
+            pool: true,
+            miner: POOL_ADDR,
+          }),
+        },
+      };
+    }
+    if (body && body.shares) {
+      return {
+        json: {
+          ok: true,
+          accepted: 0,
+          rejected: 0,
+          stale: body.shares.length,
+          template: baseTemplate({
+            id: 'fedcba9876543210',
+            share: '0000f' + 'f'.repeat(59),
+            pool: true,
+            miner: POOL_ADDR,
+          }),
+        },
+      };
+    }
+    return { status: 400, json: { ok: false } };
+  }, async ({ url, calls }) => {
+    const result = await runMiner({
+      addr: ADDR,
+      url,
+      mode: 'pool',
+      maxMs: 3200,
+      maxBlocks: 1,
+      idleOnly: false,
+      refreshMs: 1000,
+      workers: 1,
+      shareBatch: 4,
+      dryRun: false,
+    }, {
+      logEveryMs: 0,
+      staleBackoffMs: 40,
+      staleBackoffCapMs: 80,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      },
+    });
+    const sharePosts = calls.filter((c) => c.body && Array.isArray(c.body.shares));
+    assert.ok(sharePosts.length >= 1);
+    assert.ok(sharePosts.length <= 8, `stale retries burst: ${sharePosts.length}`);
+    assert.ok(sharePosts.every((c) => c.body.shares.every((s) => s.id === '0123456789abcdef' || s.id === 'fedcba9876543210')));
+    const staleIds = sharePosts.map((c) => c.body.shares[0] && c.body.shares[0].id);
+    assert.ok(staleIds.includes('fedcba9876543210'), 'expected a fresh template after stale shares');
+    assert.ok(sleeps.length >= 1, 'expected stale backoff');
+    assert.ok(sleeps.every((ms) => ms <= 80));
+    assert.equal(result.blocks, 0);
+  });
+});
+
+test('share batch logs accepted rejected and failed counts', async () => {
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  try {
+    await withMock(async ({ req, body }) => {
+      if (req.method === 'GET') {
+        return { json: { memoryChain: { height: 1070, head: 'aa'.repeat(32) } } };
+      }
+      if (body && body.template) {
+        return { json: { ok: true, template: baseTemplate({ share: '0000f' + 'f'.repeat(59), pool: true, miner: POOL_ADDR }) } };
+      }
+      if (body && body.shares) {
+        assert.ok(body.shares.length <= 4);
+        return { json: { ok: true, accepted: Math.max(0, body.shares.length - 1), rejected: 1, stale: 0, late: 0 } };
+      }
+      return { status: 400, json: { ok: false } };
+    }, async ({ url }) => {
+      await runMiner({
+        addr: ADDR,
+        url,
+        mode: 'pool',
+        maxMs: 1200,
+        maxBlocks: 1,
+        idleOnly: false,
+        refreshMs: 400,
+        workers: 1,
+        shareBatch: 4,
+        dryRun: false,
+      }, { logEveryMs: 0 });
+    });
+  } finally {
+    console.log = origLog;
+  }
+  const batchLogs = logs.filter((line) => line.includes('shareBatch=1') && !line.includes('blockShare=1'));
+  assert.ok(batchLogs.length >= 1, 'expected per-batch share logs');
+  assert.match(batchLogs[0], /accepted=/);
+  assert.match(batchLogs[0], /rejected=/);
+  assert.match(batchLogs[0], /failed=/);
 });
