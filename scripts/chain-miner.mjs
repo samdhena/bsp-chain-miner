@@ -15,6 +15,7 @@
 //   CHAIN_MINER_IDLE_ONLY    if true, mine only while the 20-minute min-difficulty rule is active
 //   CHAIN_MINER_REFRESH_MS   tip/template refresh interval, default 45000
 //   CHAIN_MINER_WORKERS      hash worker threads, default = CPU count (capped at 8)
+//   CHAIN_MINER_SHARE_BATCH  pool shares per POST, default 10 (server max 60)
 //   CHAIN_MINER_DRY_RUN      if true, hash a synthetic normal-diff template and skip the site API
 
 import crypto from 'node:crypto';
@@ -32,8 +33,12 @@ export const DEFAULT_REFRESH_MS = 45000;
 export const MAX_TARGET = '0000ffff' + '0'.repeat(56);
 export const NORMAL_TARGET = '0000003f' + 'f'.repeat(56);
 export const SHARE_TARGET = '00001' + 'f'.repeat(59);
-export const SHARE_BATCH = 60;
+export const SHARE_BATCH = 10;
+export const MAX_SHARE_BATCH = 60;
 export const MAX_WORKERS = 8;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
+export const DEFAULT_STALE_BACKOFF_MS = 400;
+export const DEFAULT_STALE_BACKOFF_CAP_MS = 8000;
 
 export function canon(o) {
   if (o === null || typeof o !== 'object') return JSON.stringify(o);
@@ -161,6 +166,8 @@ export function readConfig(env = process.env) {
     idleOnly: parseBool(env.CHAIN_MINER_IDLE_ONLY, false),
     refreshMs: parsePositiveInt(env.CHAIN_MINER_REFRESH_MS, DEFAULT_REFRESH_MS),
     workers: parsePositiveInt(env.CHAIN_MINER_WORKERS, defaultWorkerCount()),
+    shareBatch: Math.min(MAX_SHARE_BATCH, parsePositiveInt(env.CHAIN_MINER_SHARE_BATCH, SHARE_BATCH)),
+    requestTimeoutMs: parsePositiveInt(env.CHAIN_MINER_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS),
     dryRun: parseBool(env.CHAIN_MINER_DRY_RUN, false),
   };
 }
@@ -196,6 +203,44 @@ export function logLine(fields) {
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => k + '=' + v);
   console.log('chain-miner ' + parts.join(' '));
+}
+
+export function safeReason(value) {
+  let s = String(value == null ? '' : value);
+  s = s.replace(/[0-9a-fA-F]{40}/g, (m) => m.slice(0, 8) + '…');
+  s = s.replace(/[^a-zA-Z0-9._:…-]+/g, '-').replace(/^-+|-+$/g, '');
+  return s.slice(0, 80) || 'unknown';
+}
+
+export function logApiFailure({ op, status, reason }) {
+  logLine({
+    apiFail: 1,
+    op: op || 'request',
+    status: status == null ? 0 : status,
+    reason: safeReason(reason),
+  });
+}
+
+function sleepMs(ms, sleepImpl) {
+  const wait = Math.max(0, Number(ms) || 0);
+  if (typeof sleepImpl === 'function') return Promise.resolve(sleepImpl(wait));
+  return new Promise((resolve) => setTimeout(resolve, wait));
+}
+
+function requestSignal(timeoutMs) {
+  const ms = Math.max(1, Number(timeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), ms).unref?.();
+  return ac.signal;
+}
+
+function failureReason(err, fallback) {
+  if (!err) return fallback || 'request-failed';
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return 'timeout';
+  return safeReason(err.message || fallback || 'network-error');
 }
 
 function nowMs() {
@@ -246,34 +291,84 @@ export function mineNonce(tmpl, target, { deadline, startNonce = 0, stride = 1, 
   return { found: false, nonce, time: stamp, hashes };
 }
 
-async function postScore(url, body, fetchImpl) {
-  const res = await fetchImpl(url.replace(/\/+$/, '') + '/api/score', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(body),
-  });
-  let json = null;
-  try { json = await res.json(); } catch (_) { json = null; }
-  return { status: res.status, json, rateLimited: res.status === 429 };
+async function readJson(res) {
+  try { return await res.json(); } catch (_) { return null; }
+}
+
+function classifyResponse(status, json, errorReason) {
+  const rateLimited = status === 429;
+  const httpOk = status >= 200 && status < 300;
+  const bodyOk = json && typeof json === 'object' ? json.ok !== false : false;
+  const success = !errorReason && httpOk && !rateLimited && (json == null ? false : bodyOk || json.ok === undefined);
+  let reason = errorReason || '';
+  if (!reason && rateLimited) reason = (json && json.reason) || 'rate-limited';
+  if (!reason && json && json.reason) reason = json.reason;
+  if (!reason && !httpOk) reason = 'http-' + status;
+  if (!reason && json == null) reason = 'invalid-json';
+  if (!reason && json && json.ok === false) reason = 'rejected';
+  return {
+    status: status || 0,
+    json,
+    rateLimited,
+    success: !!success && !rateLimited,
+    reason: reason ? safeReason(reason) : '',
+    error: !!errorReason,
+  };
+}
+
+async function postScore(url, body, fetchImpl, timeoutMs) {
+  try {
+    const res = await fetchImpl(url.replace(/\/+$/, '') + '/api/score', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: requestSignal(timeoutMs),
+    });
+    const json = await readJson(res);
+    return classifyResponse(res.status, json, '');
+  } catch (e) {
+    return classifyResponse(0, null, failureReason(e, 'network-error'));
+  }
+}
+
+async function getScore(url, fetchImpl, timeoutMs) {
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: requestSignal(timeoutMs),
+    });
+    const json = await readJson(res);
+    return { res, json, classified: classifyResponse(res.status, json, '') };
+  } catch (e) {
+    return { res: null, json: null, classified: classifyResponse(0, null, failureReason(e, 'network-error')) };
+  }
 }
 
 export async function fetchTemplate(cfg, fetchImpl = fetch) {
   const body = { template: { addr: cfg.addr.toLowerCase(), solo: cfg.mode === 'solo' } };
-  return postScore(cfg.url, body, fetchImpl);
+  return postScore(cfg.url, body, fetchImpl, cfg.requestTimeoutMs);
 }
 
 export async function fetchTip(cfg, fetchImpl = fetch) {
-  const res = await fetchImpl(cfg.url.replace(/\/+$/, '') + '/api/score', {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
-  let json = null;
-  try { json = await res.json(); } catch (_) { json = null; }
-  const chain = json && json.memoryChain;
-  if (!chain) return { status: res.status, tip: null, rateLimited: res.status === 429 };
+  const got = await getScore(cfg.url.replace(/\/+$/, '') + '/api/score', fetchImpl, cfg.requestTimeoutMs);
+  const chain = got.json && got.json.memoryChain;
+  if (!chain) {
+    return {
+      status: got.classified.status,
+      tip: null,
+      rateLimited: got.classified.rateLimited,
+      success: false,
+      reason: got.classified.reason || 'no-tip',
+      error: got.classified.error,
+    };
+  }
   return {
-    status: res.status,
-    rateLimited: res.status === 429,
+    status: got.classified.status,
+    rateLimited: got.classified.rateLimited,
+    success: got.classified.status >= 200 && got.classified.status < 300 && !got.classified.rateLimited,
+    reason: got.classified.reason,
+    error: got.classified.error,
     tip: {
       height: chain.height,
       head: chain.head,
@@ -283,12 +378,61 @@ export async function fetchTip(cfg, fetchImpl = fetch) {
   };
 }
 
+export async function fetchBlockAt(cfg, height, fetchImpl = fetch) {
+  const from = Math.max(0, Number(height) || 0);
+  const got = await getScore(
+    cfg.url.replace(/\/+$/, '') + '/api/score?chain=1&from=' + encodeURIComponent(from),
+    fetchImpl,
+    cfg.requestTimeoutMs,
+  );
+  const blocks = got.json && Array.isArray(got.json.blocks) ? got.json.blocks : [];
+  const block = blocks.find((b) => b && b.header && Number(b.header.height) === Number(height)) || null;
+  return {
+    status: got.classified.status,
+    rateLimited: got.classified.rateLimited,
+    success: !!block && got.classified.status >= 200 && got.classified.status < 300,
+    reason: block ? '' : (got.classified.reason || 'no-block'),
+    error: got.classified.error,
+    block,
+  };
+}
+
+export function blockMatchesSolution(block, { hash, addr, height } = {}) {
+  if (!block) return false;
+  if (height != null && block.header && Number(block.header.height) !== Number(height)) return false;
+  if (hash && block.hash && String(block.hash).toLowerCase() === String(hash).toLowerCase()) return true;
+  const wallet = String(addr || '').toLowerCase();
+  if (!wallet) return false;
+  const miner = block.header && String(block.header.miner || '').toLowerCase();
+  const worker = block.txs && block.txs[0] && String(block.txs[0].worker || '').toLowerCase();
+  return miner === wallet || worker === wallet;
+}
+
+export async function confirmBlockOnChain(cfg, sol, fetchImpl = fetch) {
+  const tipGot = await fetchTip(cfg, fetchImpl);
+  if (tipGot.tip && sol && sol.hash && Number(tipGot.tip.height) === Number(sol.height)
+    && String(tipGot.tip.head || '').toLowerCase() === String(sol.hash).toLowerCase()) {
+    return { won: true, via: 'tip', tip: tipGot.tip };
+  }
+  if (sol && sol.height != null) {
+    const blockGot = await fetchBlockAt(cfg, sol.height, fetchImpl);
+    if (blockMatchesSolution(blockGot.block, { hash: sol.hash, addr: cfg.addr, height: sol.height })) {
+      return { won: true, via: 'block', tip: tipGot.tip, block: blockGot.block };
+    }
+    if (tipGot.tip && Number(tipGot.tip.height) > Number(sol.height) && sol.hash
+      && String(tipGot.tip.head || '').toLowerCase() === String(sol.hash).toLowerCase()) {
+      return { won: true, via: 'tip', tip: tipGot.tip };
+    }
+  }
+  return { won: false, tip: tipGot.tip, tipGot };
+}
+
 export async function submitMine(cfg, sol, fetchImpl = fetch) {
-  return postScore(cfg.url, { mine: { id: sol.id, nonce: sol.nonce, time: sol.time } }, fetchImpl);
+  return postScore(cfg.url, { mine: { id: sol.id, nonce: sol.nonce, time: sol.time } }, fetchImpl, cfg.requestTimeoutMs);
 }
 
 export async function submitShares(cfg, shares, fetchImpl = fetch) {
-  return postScore(cfg.url, { shares }, fetchImpl);
+  return postScore(cfg.url, { shares }, fetchImpl, cfg.requestTimeoutMs);
 }
 
 function summary(state) {
@@ -451,6 +595,9 @@ export async function runMiner(cfg, opts = {}) {
   const deadline = started + cfg.maxMs;
   const refreshMs = Math.max(1000, cfg.refreshMs || DEFAULT_REFRESH_MS);
   const logEveryMs = opts.logEveryMs == null ? 15000 : opts.logEveryMs;
+  const shareBatch = Math.max(1, Math.min(MAX_SHARE_BATCH, cfg.shareBatch || SHARE_BATCH));
+  const staleBackoffMs = opts.staleBackoffMs == null ? DEFAULT_STALE_BACKOFF_MS : Math.max(0, Number(opts.staleBackoffMs) || 0);
+  const staleBackoffCapMs = opts.staleBackoffCapMs == null ? DEFAULT_STALE_BACKOFF_CAP_MS : Math.max(0, Number(opts.staleBackoffCapMs) || 0);
   const state = {
     mode: cfg.mode,
     height: '',
@@ -479,6 +626,7 @@ export async function runMiner(cfg, opts = {}) {
     maxBlocks: cfg.maxBlocks,
     idleOnly: cfg.idleOnly ? 1 : 0,
     refreshMs,
+    shareBatch,
     workers: state.workers,
     dryRun: cfg.dryRun ? 1 : 0,
   });
@@ -487,6 +635,7 @@ export async function runMiner(cfg, opts = {}) {
   let lastProgress = started;
   let tmpl = null;
   let lastRefresh = 0;
+  let staleAttempt = 0;
 
   const noteHashes = (n) => {
     state.hashes += n || 0;
@@ -521,6 +670,25 @@ export async function runMiner(cfg, opts = {}) {
     });
   };
 
+  const dropStaleShares = () => {
+    const dropped = pendingShares.length;
+    pendingShares.length = 0;
+    return dropped;
+  };
+
+  const backoffAfterStale = async () => {
+    const wait = Math.min(staleBackoffCapMs, staleBackoffMs * (2 ** staleAttempt));
+    staleAttempt++;
+    if (wait > 0 && nowMs() < deadline) {
+      logLine({ backoffMs: wait, reason: 'stale', attempt: staleAttempt });
+      await sleepMs(Math.min(wait, Math.max(0, deadline - nowMs())), opts.sleep);
+    }
+  };
+
+  const noteSuccess = () => {
+    staleAttempt = 0;
+  };
+
   const loadTemplate = async () => {
     if (cfg.dryRun) {
       applyTemplate(dryTemplate(cfg));
@@ -528,14 +696,17 @@ export async function runMiner(cfg, opts = {}) {
     }
     state.apiCalls++;
     const got = await fetchTemplate(cfg, fetchImpl);
+    if (!got.success || got.rateLimited) {
+      logApiFailure({ op: 'template', status: got.status, reason: got.reason || (got.rateLimited ? 'rate-limited' : 'no-template') });
+    }
     if (got.rateLimited) {
       state.stop = 'rate-limited';
       return false;
     }
     const next = got.json && got.json.template;
     if (!next || !next.id) {
-      state.stop = got.json && got.json.reason ? String(got.json.reason) : 'no-template';
-      state.exitCode = got.status >= 500 ? 1 : 0;
+      state.stop = got.json && got.json.reason ? safeReason(got.json.reason) : (got.reason || 'no-template');
+      state.exitCode = got.status >= 500 || got.error ? 1 : 0;
       return false;
     }
     if (cfg.mode === 'pool' && next.pool !== true) {
@@ -556,6 +727,9 @@ export async function runMiner(cfg, opts = {}) {
     if (!forceTemplate && tmpl) {
       state.apiCalls++;
       const tipGot = await fetchTip(cfg, fetchImpl);
+      if (!tipGot.success || tipGot.rateLimited || !tipGot.tip) {
+        logApiFailure({ op: 'tip', status: tipGot.status, reason: tipGot.reason || (tipGot.rateLimited ? 'rate-limited' : 'no-tip') });
+      }
       if (tipGot.rateLimited) {
         state.stop = 'rate-limited';
         return false;
@@ -572,24 +746,135 @@ export async function runMiner(cfg, opts = {}) {
     return loadTemplate();
   };
 
-  const flushShares = async () => {
+  const countWonBlock = (hit, via) => {
+    state.blocks++;
+    logLine({
+      block: 1,
+      height: (hit && hit.height) || state.height,
+      nonce: hit && hit.nonce,
+      hashes: state.hashes,
+      via: via || 'submit',
+    });
+  };
+
+  const confirmWonBlock = async (hit) => {
+    if (cfg.dryRun || !hit) return false;
+    state.apiCalls++;
+    const confirmed = await confirmBlockOnChain(cfg, {
+      height: hit.height != null ? hit.height : (tmpl && tmpl.height),
+      hash: hit.hash,
+    }, fetchImpl);
+    if (confirmed.won) {
+      countWonBlock(hit, confirmed.via || 'chain');
+      return true;
+    }
+    return false;
+  };
+
+  const submitFoundBlock = async (hit) => {
+    const height = tmpl && tmpl.height;
+    const sol = { id: tmpl.id, nonce: hit.nonce, time: hit.time, hash: hit.hash, height };
+    if (cfg.dryRun) {
+      countWonBlock(sol, 'dry-run');
+      return { won: true };
+    }
+    state.apiCalls++;
+    const submitted = cfg.mode === 'solo'
+      ? await submitMine(cfg, sol, fetchImpl)
+      : await submitShares(cfg, [{ id: sol.id, nonce: sol.nonce, time: sol.time }], fetchImpl);
+    const json = submitted.json || {};
+    const accepted = Number(json.accepted) || 0;
+    if (cfg.mode === 'pool') {
+      logLine({
+        shareBatch: 1,
+        blockShare: 1,
+        submitted: 1,
+        accepted,
+        rejected: Number(json.rejected) || 0,
+        failed: submitted.success ? 0 : 1,
+        stale: Number(json.stale) || 0,
+        reason: submitted.success ? '' : (submitted.reason || 'submit-failed'),
+      });
+      if (accepted) state.shares += accepted;
+    }
+    if (submitted.success && json.block) {
+      noteSuccess();
+      countWonBlock(sol, 'submit');
+      return { won: true };
+    }
+    if (!submitted.success || submitted.rateLimited || submitted.error || !json.block) {
+      if (!submitted.success || submitted.rateLimited || submitted.error) {
+        logApiFailure({
+          op: cfg.mode === 'solo' ? 'mine' : 'block-share',
+          status: submitted.status,
+          reason: submitted.reason || (submitted.rateLimited ? 'rate-limited' : 'submit-failed'),
+        });
+      }
+      if (await confirmWonBlock(sol)) {
+        noteSuccess();
+        return { won: true, confirmed: true };
+      }
+    }
+    if (submitted.rateLimited) return { rateLimited: true };
+    if (json.reason === 'stale' || json.template || Number(json.stale) > 0) {
+      return { stale: true, template: json.template || null };
+    }
+    return { failed: true, reason: submitted.reason || json.reason || 'submit-failed' };
+  };
+
+  const flushOneBatch = async () => {
     if (!pendingShares.length) return { ok: true };
     if (cfg.dryRun) {
       state.shares += pendingShares.length;
       pendingShares.length = 0;
       return { ok: true };
     }
-    const batch = pendingShares.splice(0, SHARE_BATCH);
+    const batch = pendingShares.splice(0, shareBatch);
     state.apiCalls++;
     const sent = await submitShares(cfg, batch, fetchImpl);
-    if (sent.rateLimited) return { rateLimited: true };
-    if (sent.json && sent.json.accepted) state.shares += Number(sent.json.accepted) || 0;
-    if (sent.json && sent.json.block) {
-      state.blocks++;
-      logLine({ block: 1, height: state.height, hashes: state.hashes });
+    const json = sent.json || {};
+    const accepted = Number(json.accepted) || 0;
+    const rejected = Number(json.rejected) || 0;
+    const stale = Number(json.stale) || 0;
+    const late = Number(json.late) || 0;
+    const failed = sent.success ? Math.max(0, batch.length - accepted - rejected - Math.max(0, stale - late)) : batch.length;
+    logLine({
+      shareBatch: 1,
+      submitted: batch.length,
+      accepted,
+      rejected,
+      failed,
+      stale,
+      late,
+      reason: sent.success ? (rejected || stale ? safeReason(json.reason || (stale ? 'stale' : 'rejected')) : '') : (sent.reason || 'submit-failed'),
+    });
+    if (sent.success && accepted) state.shares += accepted;
+    if (sent.success && json.block && state.blocks < cfg.maxBlocks) countWonBlock({ height: state.height }, 'share-batch');
+    if (!sent.success || sent.rateLimited || sent.error) {
+      logApiFailure({ op: 'shares', status: sent.status, reason: sent.reason || (sent.rateLimited ? 'rate-limited' : 'submit-failed') });
     }
-    if (sent.json && sent.json.template) return { stale: true, template: sent.json.template };
+    if (sent.rateLimited) return { rateLimited: true };
+    if (!sent.success) return { failed: true, reason: sent.reason || 'submit-failed' };
+    if (stale > 0 || json.template) return { stale: true, template: json.template || null };
+    noteSuccess();
     return { ok: true };
+  };
+
+  const flushShares = async () => {
+    while (pendingShares.length) {
+      const flushed = await flushOneBatch();
+      if (!flushed.ok) return flushed;
+    }
+    return { ok: true };
+  };
+
+  const recoverStale = async (template) => {
+    const dropped = dropStaleShares();
+    logLine({ tip: 'changed', reason: 'stale-share', dropped });
+    if (template && template.id) applyTemplate(template);
+    else if (!(await loadTemplate())) return false;
+    await backoffAfterStale();
+    return true;
   };
 
   try {
@@ -622,26 +907,22 @@ export async function runMiner(cfg, opts = {}) {
       });
       noteHashes(mined.hashes);
       for (const hit of mined.hits) {
-        if (cfg.mode === 'pool') pendingShares.push({ id: tmpl.id, nonce: hit.nonce, time: hit.time });
+        if (cfg.mode === 'pool') pendingShares.push({ id: tmpl.id, nonce: hit.nonce, time: hit.time, hash: hit.hash, block: !!hit.block });
         if (hit.block) blockHit = hit;
       }
 
-      if (blockHit && cfg.mode === 'solo') {
-        if (cfg.dryRun) {
-          state.blocks++;
-          state.stop = 'block-found';
-          logLine({ block: 1, height: state.height, nonce: blockHit.nonce, dryRun: 1 });
-          break;
+      if (blockHit) {
+        if (cfg.mode === 'pool') {
+          const idx = pendingShares.findIndex((s) => s.block && s.nonce === blockHit.nonce && s.time === blockHit.time);
+          if (idx >= 0) pendingShares.splice(idx, 1);
         }
-        state.apiCalls++;
-        const submitted = await submitMine(cfg, { id: tmpl.id, nonce: blockHit.nonce, time: blockHit.time }, fetchImpl);
-        if (submitted.rateLimited) {
-          state.stop = 'rate-limited';
-          break;
-        }
-        if (submitted.json && submitted.json.ok && submitted.json.block) {
-          state.blocks++;
-          logLine({ block: 1, height: state.height, nonce: blockHit.nonce });
+        const submitted = await submitFoundBlock(blockHit);
+        if (submitted.won) {
+          if (cfg.mode === 'pool' && pendingShares.length && state.stop !== 'rate-limited') {
+            const flushed = await flushShares();
+            if (flushed.rateLimited) state.stop = 'rate-limited';
+            else if (flushed.stale) dropStaleShares();
+          }
           if (state.blocks >= cfg.maxBlocks) {
             state.stop = 'block-found';
             break;
@@ -649,31 +930,43 @@ export async function runMiner(cfg, opts = {}) {
           if (!(await refreshWork({ forceTemplate: true }))) break;
           continue;
         }
-        if (submitted.json && (submitted.json.reason === 'stale' || submitted.json.template)) {
-          logLine({ tip: 'changed', reason: submitted.json.reason || 'stale' });
-          if (submitted.json.template) applyTemplate(submitted.json.template);
-          else if (!(await refreshWork({ forceTemplate: true }))) break;
+        if (submitted.rateLimited) {
+          state.stop = 'rate-limited';
+          break;
+        }
+        if (submitted.stale) {
+          if (!(await recoverStale(submitted.template))) break;
           continue;
         }
-        state.stop = (submitted.json && submitted.json.reason) || 'submit-failed';
-        break;
+        if (submitted.failed) {
+          logLine({ submit: 'failed', reason: safeReason(submitted.reason || 'submit-failed'), height: state.height });
+          if (!(await refreshWork({ forceTemplate: true }))) break;
+          continue;
+        }
       }
 
-      if (cfg.mode === 'pool' && (pendingShares.length >= SHARE_BATCH || (blockHit && pendingShares.length) || nowMs() >= deadline || nowMs() >= lastRefresh + refreshMs)) {
+      if (cfg.mode === 'pool' && (pendingShares.length >= shareBatch || nowMs() >= deadline || nowMs() >= lastRefresh + refreshMs)) {
         const flushed = await flushShares();
         if (flushed.rateLimited) {
           state.stop = 'rate-limited';
           break;
         }
         if (flushed.stale) {
-          logLine({ tip: 'changed', reason: 'stale-share' });
-          applyTemplate(flushed.template);
+          if (!(await recoverStale(flushed.template))) break;
           continue;
+        }
+        if (flushed.failed) {
+          dropStaleShares();
         }
         if (state.blocks >= cfg.maxBlocks) {
           state.stop = 'block-found';
           break;
         }
+      }
+
+      if (state.blocks >= cfg.maxBlocks) {
+        state.stop = 'block-found';
+        break;
       }
 
       if (nowMs() >= deadline) break;
@@ -683,10 +976,13 @@ export async function runMiner(cfg, opts = {}) {
       }
     }
 
-    if (cfg.mode === 'pool' && pendingShares.length && state.stop !== 'rate-limited') {
+    if (cfg.mode === 'pool' && pendingShares.length && state.stop !== 'rate-limited' && state.blocks < cfg.maxBlocks) {
       const flushed = await flushShares();
       if (flushed.rateLimited) state.stop = 'rate-limited';
-      else if (flushed.stale && state.stop === 'ok') state.stop = 'tip-changed';
+      else if (flushed.stale && state.stop === 'ok') {
+        dropStaleShares();
+        state.stop = 'tip-changed';
+      }
     }
 
     if (state.blocks >= cfg.maxBlocks && (state.stop === 'ok' || state.stop === 'block-found')) state.stop = 'block-found';
